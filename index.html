@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>BearHustle — Marketplace (ApeChain)</title>
+
+  <!-- ethers.js və seaport-js -->
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@opensea/seaport-js@1.3.0/dist/index.min.js"></script>
+
+  <style>
+    :root{--bg:#0c0c0c;--card:#111;--accent:#ffb300;--muted:#bbb}
+    body{background:var(--bg);color:#fff;font-family:Inter,Arial,Helvetica,sans-serif;margin:0;padding:20px}
+    .container{max-width:1100px;margin:0 auto}
+    header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    h1{font-size:20px;margin:0;color:var(--accent)}
+    .controls{display:flex;gap:8px;align-items:center}
+    button{background:var(--accent);color:#000;border:none;padding:8px 12px;border-radius:10px;cursor:pointer;font-weight:600}
+    .card{background:var(--card);border:1px solid #222;padding:14px;border-radius:12px;margin-top:14px}
+    .tabs{display:flex;gap:8px;margin-bottom:12px}
+    .tab{padding:8px 12px;border-radius:8px;cursor:pointer;background:#161616;color:#ddd}
+    .tab.active{background:var(--accent);color:#000}
+    .list{display:flex;flex-direction:column;gap:8px}
+    .item{display:flex;justify-content:space-between;align-items:center;padding:10px;border-radius:10px;border:1px solid #1a1a1a}
+    .muted{color:var(--muted);font-size:13px}
+    .small{font-size:13px;color:#ddd}
+    .left{display:flex;gap:12px;align-items:center}
+    .thumb{width:72px;height:72px;background:#000;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#777;font-size:12px;overflow:hidden}
+    .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+    .row{display:flex;gap:8px;align-items:center}
+    footer{margin-top:18px;color:#aaa;font-size:13px}
+    @media (max-width:600px){ .left{flex-direction:column;align-items:flex-start} .thumb{width:56px;height:56px} }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>BearHustle Marketplace 🦧 (ApeChain)</h1>
+      <div class="controls">
+        <button id="connectBtn">Cüzdanı qoş</button>
+        <span id="addr" class="small" style="margin-left:8px"></span>
+      </div>
+    </header>
+
+    <div class="card">
+      <div class="tabs">
+        <div id="tabListings" class="tab active">🟢 Satışda olanlar</div>
+        <div id="tabOwned" class="tab">⚪ Məndə olanlar</div>
+      </div>
+
+      <div id="content">
+        <div id="listingsView">
+          <p class="muted">Seaport üzərindən aktiv listinglər (ApeChain). Şəkillər IPFS-dən və ya token metadata-dan çəkilir.</p>
+          <div id="listings" class="list"></div>
+        </div>
+
+        <div id="ownedView" style="display:none">
+          <p class="muted">Qoşulmuş cüzdanın bu kolleksiyadakı tokenləri (şəkillərlə).</p>
+          <div id="owned" class="list"></div>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      Bu səhifə Reservoir indexer-dən listləri çəkir və Seaport SDK ilə saytdan birbaşa <code>fulfillOrder</code> icra edə bilər. IPFS linkləri avtomatik çevrilir.
+    </footer>
+  </div>
+
+<script>
+/* ====== Konfiqurasiya ====== */
+const CHAIN = "apechain";
+const RESERVOIR_API_BASE = "https://api.reservoir.tools";
+const APECHAIN_RPC = "https://rpc.apechain.com";
+const COLLECTION = "0x2Fab352aB90EF845598D2c33F947A9097484a178"; // Sənin kontrakt
+const LIST_LIMIT = 20;
+/* ========================== */
+
+let provider, signer, userAddress, seaport;
+
+const connectBtn = document.getElementById("connectBtn");
+const addrSpan = document.getElementById("addr");
+const listingsEl = document.getElementById("listings");
+const ownedEl = document.getElementById("owned");
+const tabListings = document.getElementById("tabListings");
+const tabOwned = document.getElementById("tabOwned");
+const listingsView = document.getElementById("listingsView");
+const ownedView = document.getElementById("ownedView");
+
+tabListings.onclick = () => { tabListings.classList.add("active"); tabOwned.classList.remove("active"); listingsView.style.display="block"; ownedView.style.display="none"; };
+tabOwned.onclick = () => { tabOwned.classList.add("active"); tabListings.classList.remove("active"); listingsView.style.display="none"; ownedView.style.display="block"; };
+
+/* Utility helpers */
+function short(a){ return a ? a.slice(0,6)+"..."+a.slice(-4) : ""; }
+function el(tag, cls, html){ const e=document.createElement(tag); if(cls) e.className=cls; if(html!==undefined) e.innerHTML=html; return e; }
+function ipfsToHttp(uri){
+  if(!uri) return null;
+  if(uri.startsWith("ipfs://")) {
+    return uri.replace("ipfs://", "https://ipfs.io/ipfs/");
+  }
+  // common metadata sometimes like ipfs://ipfs/Qm...
+  if(uri.startsWith("ipfs/")) return "https://ipfs.io/" + uri;
+  return uri;
+}
+
+/* Ensure ApeChain network */
+async function ensureApechain(provider) {
+  try {
+    const net = await provider.getNetwork();
+    if (net.chainId !== 33139) {
+      try {
+        await provider.provider.request({
+          method: "wallet_switchEthereumChain",
+          params: [{ chainId: "0x8163" }]
+        });
+      } catch (err) {
+        if (err.code === 4902) {
+          await provider.provider.request({
+            method: "wallet_addEthereumChain",
+            params: [{
+              chainId: "0x8163",
+              chainName: "ApeChain Mainnet",
+              nativeCurrency: { name: "APE", symbol: "APE", decimals: 18 },
+              rpcUrls: [APECHAIN_RPC],
+              blockExplorerUrls: ["https://apescan.io"]
+            }]
+          });
+        } else {
+          console.warn("Network switch error", err);
+        }
+      }
+    }
+  } catch(e){ console.warn("ensureApechain error", e); }
+}
+
+/* Connect wallet */
+connectBtn.onclick = async () => {
+  if (!window.ethereum) return alert("Metamask tapılmadı. Zəhmət olmasa əlavə et.");
+  provider = new ethers.providers.Web3Provider(window.ethereum);
+  await provider.send("eth_requestAccounts", []);
+  signer = provider.getSigner();
+  userAddress = await signer.getAddress();
+  addrSpan.textContent = short(userAddress);
+  connectBtn.textContent = "Qoşuldu ✅";
+  connectBtn.disabled = true;
+
+  await ensureApechain(provider);
+  seaport = new window.Seaport.Seaport(signer);
+
+  // yükle owned tab
+  await loadOwned();
+};
+
+/* Load listings (Seaport asks) with metadata */
+async function loadListings() {
+  listingsEl.innerHTML = el('div','muted','Yüklənir…').outerHTML;
+  try {
+    const url = `${RESERVOIR_API_BASE}/orders/asks/v3?contract=${COLLECTION}&chain=${CHAIN}&limit=${LIST_LIMIT}&includePrivate=false`;
+    const r = await fetch(url, { headers: { "Accept": "application/json" }});
+    if (!r.ok) throw new Error("Reservoir API xətası: " + r.status);
+    const data = await r.json();
+
+    listingsEl.innerHTML = "";
+    if (!data.orders || data.orders.length===0) {
+      listingsEl.appendChild(el('div','muted','Heç bir aktiv listing tapılmadı.'));
+      return;
+    }
+
+    // Preload token metadata for orders that lack image
+    for (const order of data.orders) {
+      const tokenId = order.tokenId || (order.token && order.token.tokenId) || (order.tokens && order.tokens[0] && order.tokens[0].tokenId) || null;
+      // Try to get image URL from several places
+      let img = null;
+      if (order.token && order.token.image) img = order.token.image;
+      if (!img && order.token && order.token.metadata && order.token.metadata.image) img = order.token.metadata.image;
+      // Some Reservoir responses use order.price.token or order.price.amount.display
+      const price = (order.price && order.price.amount && order.price.amount.decimal) ? order.price.amount.decimal : (order.displayPrice || "—");
+      const currency = (order.price && order.price.currency && order.price.currency.symbol) ? order.price.currency.symbol : "APE";
+      const seller = order.maker || (order.maker && order.maker.address) || (order.owner) || "—";
+
+      // If no image found, fetch token metadata via Reservoir token endpoint
+      if (!img && tokenId) {
+        try {
+          const tkUrl = `${RESERVOIR_API_BASE}/tokens/v1?contract=${COLLECTION}&tokenId=${tokenId}&chain=${CHAIN}`;
+          const tkResp = await fetch(tkUrl, { headers: { "Accept": "application/json" }});
+          if (tkResp.ok) {
+            const tkData = await tkResp.json();
+            if (tkData && tkData.tokens && tkData.tokens[0]) {
+              img = tkData.tokens[0].token && (tkData.tokens[0].token.image || tkData.tokens[0].token.metadata?.image) || null;
+            }
+          }
+        } catch(e){
+          console.warn("token metadata fetch failed", e);
+        }
+      }
+
+      const imgUrl = ipfsToHttp(img);
+
+      const item = el('div','item');
+      const left = el('div','left');
+      const thumb = el('div','thumb');
+      thumb.innerHTML = imgUrl ? `<img src="${imgUrl}" alt="thumb">` : `#${tokenId || "—"}`;
+      left.appendChild(thumb);
+
+      const infoHtml = `<div style="font-weight:700">${COLLECTION.slice(0,8)}... — #${tokenId || "—"}</div>
+        <div class="small muted">${price} ${currency} • Seller: ${short(seller)}</div>`;
+      const info = el('div','', infoHtml);
+      left.appendChild(info);
+      item.appendChild(left);
+
+      const buyBtn = el('button','','Buy');
+      buyBtn.dataset.order = encodeURIComponent(JSON.stringify(order));
+      buyBtn.onclick = buyOrder;
+      const viewBtn = el('button','','Explorer');
+      viewBtn.onclick = ()=> {
+        if (tokenId) window.open(`https://apescan.io/token/${COLLECTION}?a=${tokenId}`,'_blank');
+        else window.open("https://opensea.io",'_blank');
+      };
+
+      const actions = el('div','row');
+      actions.appendChild(buyBtn);
+      actions.appendChild(viewBtn);
+      item.appendChild(actions);
+
+      listingsEl.appendChild(item);
+    }
+
+  } catch (e) {
+    console.error(e);
+    listingsEl.innerHTML = `<div class="muted">Xəta: ${e.message}</div>`;
+  }
+}
+
+/* Load owned tokens for connected wallet (with images) */
+async function loadOwned() {
+  ownedEl.innerHTML = el('div','muted','Yüklənir…').outerHTML;
+  if (!userAddress) {
+    ownedEl.innerHTML = `<div class="muted">Əvvəlcə cüzdanı qoşun (Connect).</div>`;
+    return;
+  }
+  try {
+    const url = `${RESERVOIR_API_BASE}/users/${userAddress}/tokens/v1?collection=${COLLECTION}&chain=${CHAIN}&limit=100`;
+    const r = await fetch(url, { headers: { "Accept": "application/json" }});
+    if (!r.ok) throw new Error("Reservoir API xətası: " + r.status);
+    const data = await r.json();
+
+    ownedEl.innerHTML = "";
+    if (!data.tokens || data.tokens.length===0) {
+      ownedEl.appendChild(el('div','muted','Bu cüzdanda heç bir token tapılmadı (bu kolleksiyada).'));
+      return;
+    }
+
+    for (const t of data.tokens) {
+      const tokenId = (t.token && t.token.tokenId) || t.tokenId || "—";
+      const rawImg = (t.token && t.token.image) || t.token?.metadata?.image || null;
+      const imgUrl = ipfsToHttp(rawImg);
+
+      const item = el('div','item');
+      const left = el('div','left');
+      const thumb = el('div','thumb');
+      thumb.innerHTML = imgUrl ? `<img src="${imgUrl}" alt="thumb">` : `#${tokenId}`;
+      left.appendChild(thumb);
+
+      const info = el('div','', `<div style="font-weight:700">#${tokenId}</div>
+        <div class="small muted">Sənin tokenin</div>`);
+      left.appendChild(info);
+      item.appendChild(left);
+
+      const actions = el('div','row');
+      const openBtn = el('button','','Explorer');
+      openBtn.onclick = ()=> window.open(`https://apescan.io/token/${COLLECTION}?a=${tokenId}`,'_blank');
+      const listBtn = el('button','','List on OpenSea');
+      listBtn.onclick = ()=> window.open(`https://opensea.io/assets/${COLLECTION}/${tokenId}`,'_blank');
+      actions.appendChild(openBtn); actions.appendChild(listBtn);
+      item.appendChild(actions);
+
+      ownedEl.appendChild(item);
+    }
+
+  } catch (e) {
+    console.error(e);
+    ownedEl.innerHTML = `<div class="muted">Xəta: ${e.message}</div>`;
+  }
+}
+
+/* Buy order: use seaport.fulfillOrder (seaport-js) */
+async function buyOrder(evt) {
+  const btn = evt.currentTarget;
+  const orderRaw = decodeURIComponent(btn.dataset.order || "");
+  let order;
+  try { order = JSON.parse(orderRaw); } catch(e){ return alert("Order parse xətası"); }
+
+  if (!seaport) return alert("Əvvəlcə cüzdanı qoş!");
+
+  try {
+    btn.textContent = "İcra olunur...";
+    btn.disabled = true;
+
+    const { executeAllActions } = await seaport.fulfillOrder({
+      order: order.rawData || order.protocol_data || order,
+      accountAddress: userAddress,
+    });
+
+    const tx = await executeAllActions();
+    alert("Əməliyyat göndərildi! Tx: " + tx.hash);
+    console.log("TX:", tx);
+    // yenilə
+    setTimeout(()=>{ loadListings(); loadOwned(); }, 5000);
+  } catch (err) {
+    console.error(err);
+    // seaport-js tez-tez ötürülən error strukturlarına görə detalları müxtəlif yerlərdə saxlayır
+    const msg = err && (err.message || err.toString()) || "naməlum xəta";
+    alert("Xəta: " + msg);
+  } finally {
+    btn.textContent = "Buy";
+    btn.disabled = false;
+  }
+}
+
+/* Auto-load listings on page load */
+window.addEventListener('load', async () => {
+  await loadListings();
+});
+</script>
+</body>
+</html>
